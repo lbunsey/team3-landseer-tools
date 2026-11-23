@@ -187,16 +187,154 @@ FAMILIES = {
 }
 
 
+# ---------- generated families: the architecture follows from the name, so it is exact ----------
+# Unlike the templates above, these factories take only (num_classes, norm_layer): a selector that
+# passes e.g. pretrained=True (torchvision/ImageNet style) is left alone instead of silently ignored.
+
+CIFAR_RESNET = '''
+class BasicBlock(nn.Module):
+    def __init__(self, in_planes, planes, stride=1, norm_layer=nn.BatchNorm2d):
+        super(BasicBlock, self).__init__()
+        self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn1 = norm_layer(planes)
+        self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn2 = norm_layer(planes)
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_planes != planes:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_planes, planes, kernel_size=1, stride=stride, bias=False),
+                norm_layer(planes))
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        return F.relu(out + self.shortcut(x))
+
+
+class CifarResNet(nn.Module):
+    """He et al. (2016) CIFAR ResNet: depth = 6n + 2, a 3x3 stem, then 3 stages of n basic blocks
+    with 16/32/64 channels (stride 2 at stages 2 and 3), global average pooling and a linear layer."""
+
+    def __init__(self, depth, num_classes=10, norm_layer=nn.BatchNorm2d):
+        super(CifarResNet, self).__init__()
+        assert (depth - 2) % 6 == 0, "CIFAR ResNet depth must be 6n + 2"
+        n = (depth - 2) // 6
+        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = norm_layer(16)
+        layers, in_planes = [], 16
+        for planes, stride in [(16, 1), (32, 2), (64, 2)]:
+            for s in [stride] + [1] * (n - 1):
+                layers.append(BasicBlock(in_planes, planes, s, norm_layer))
+                in_planes = planes
+        self.layers = nn.Sequential(*layers)
+        self.linear = nn.Linear(64, num_classes)
+
+    def forward(self, x):
+        out = F.relu(self.bn1(self.conv1(x)))
+        out = self.layers(out)
+        out = F.adaptive_avg_pool2d(out, 1).flatten(1)
+        return self.linear(out)
+
+
+def FACTORY(num_classes=10, norm_layer=nn.BatchNorm2d):
+    return CifarResNet(DEPTH, num_classes, norm_layer)
+'''
+
+WIDE_RESNET = '''
+class WideBlock(nn.Module):
+    def __init__(self, in_planes, planes, stride, norm_layer):
+        super(WideBlock, self).__init__()
+        self.bn1 = norm_layer(in_planes)
+        self.conv1 = nn.Conv2d(in_planes, planes, kernel_size=3, stride=stride, padding=1, bias=False)
+        self.bn2 = norm_layer(planes)
+        self.conv2 = nn.Conv2d(planes, planes, kernel_size=3, stride=1, padding=1, bias=False)
+        self.shortcut = None
+        if stride != 1 or in_planes != planes:
+            self.shortcut = nn.Conv2d(in_planes, planes, kernel_size=1, stride=stride, bias=False)
+
+    def forward(self, x):
+        out = F.relu(self.bn1(x))
+        shortcut = self.shortcut(out) if self.shortcut is not None else x
+        out = self.conv2(F.relu(self.bn2(self.conv1(out))))
+        return out + shortcut
+
+
+class WideResNet(nn.Module):
+    """Zagoruyko & Komodakis (2016) WRN-d-k: n = (d - 4) / 6 pre-activation blocks per stage,
+    widths 16, 16k, 32k, 64k."""
+
+    def __init__(self, depth, widen, num_classes=10, norm_layer=nn.BatchNorm2d):
+        super(WideResNet, self).__init__()
+        assert (depth - 4) % 6 == 0, "WRN depth must be 6n + 4"
+        n, widths = (depth - 4) // 6, [16 * widen, 32 * widen, 64 * widen]
+        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, bias=False)
+        layers, in_planes = [], 16
+        for planes, stride in zip(widths, [1, 2, 2]):
+            for s in [stride] + [1] * (n - 1):
+                layers.append(WideBlock(in_planes, planes, s, norm_layer))
+                in_planes = planes
+        self.layers = nn.Sequential(*layers)
+        self.bn = norm_layer(in_planes)
+        self.linear = nn.Linear(in_planes, num_classes)
+
+    def forward(self, x):
+        out = self.layers(self.conv1(x))
+        out = F.relu(self.bn(out))
+        out = F.adaptive_avg_pool2d(out, 1).flatten(1)
+        return self.linear(out)
+
+
+def FACTORY(num_classes=10, norm_layer=nn.BatchNorm2d):
+    return WideResNet(DEPTH, WIDEN, num_classes, norm_layer)
+'''
+
+IMAGENET_RESNET_DEPTHS = {18, 34, 50, 101, 152}   # these are the torchvision (ImageNet) ResNets
+
+
+def generated(model_name):
+    """(factory, title, body) for a model whose architecture follows from its name, else None."""
+    raw = model_name.strip().lower()
+    m = re.fullmatch(r"(?:wrn|wide[-_]?resnet)[-_]?(\d+)[-_x](\d+)", raw)
+    if m and (int(m.group(1)) - 4) % 6 == 0:
+        d, k = int(m.group(1)), int(m.group(2))
+        factory = f"wrn{d}_{k}"
+        return (factory, f"WRN-{d}-{k} (Zagoruyko & Komodakis, 2016): {(d - 4) // 6} blocks per stage, "
+                         f"widths 16/{16 * k}/{32 * k}/{64 * k}",
+                WIDE_RESNET.replace("FACTORY", factory).replace("DEPTH", str(d)).replace("WIDEN", str(k)))
+    m = re.fullmatch(r"resnet(\d+)", re.sub(r"[^a-z0-9]", "", raw))
+    if m and int(m.group(1)) not in IMAGENET_RESNET_DEPTHS and int(m.group(1)) >= 8 and (int(m.group(1)) - 2) % 6 == 0:
+        d = int(m.group(1))
+        factory = f"resnet{d}"
+        return (factory, f"ResNet-{d} for CIFAR (He et al., 2016): 3 stages of {(d - 2) // 6} basic blocks, "
+                         "widths 16/32/64",
+                CIFAR_RESNET.replace("FACTORY", factory).replace("DEPTH", str(d)))
+    return None
+
+
 def find_template(model_name):
-    """'VGG-16', 'vgg16_bn' and 'PreAct-ResNet18' map to a factory; returns
+    """'VGG-16', 'vgg16_bn', 'PreAct-ResNet18', 'ResNet-20' and 'WRN-28-10' map to a factory; returns
     (factory, file stem, file source, note), or None if no template fits."""
     key = re.sub(r"[^a-z0-9]", "", model_name.lower())
     key = re.sub(r"^(vgg\d+)bn$", r"\1", key)
     for stem, (title, body, factories, note) in FAMILIES.items():
         if key in factories:
             return key, stem, HEADER.format(title=title) + body.lstrip("\n"), note
+    gen = generated(model_name)
+    if gen:
+        factory, title, body = gen
+        return factory, factory, HEADER.format(title=title) + body.lstrip("\n"), f"generated from the standard definition: {title}"
     return None
 
 
+def template_title(model_name):
+    """A one-line description of the standard architecture behind a template, or ''."""
+    gen = generated(model_name)
+    if gen:
+        return gen[1]
+    t = find_template(model_name)
+    return next((title for stem, (title, _, factories, _) in FAMILIES.items() if t and t[0] in factories), "")
+
+
 def template_names():
-    return [f for _, _, factories, _ in FAMILIES.values() for f in factories]
+    return [f for _, _, factories, _ in FAMILIES.values() for f in factories] + \
+        ["resnet20/32/44/56/110 (CIFAR)", "wrn-d-k"]
