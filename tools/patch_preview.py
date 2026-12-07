@@ -326,12 +326,16 @@ def preview_patch(
     replacements: list[LineRangeEdit] | None = None,
     reason: str = '',
     task_id: str = '',
+    use_draft: bool = False,
 ) -> dict:
     """Preview modifying or creating one UTF-8 file without writing it.
 
 For a new file use operation='create', expected_hash=''; the parent directory
 must exist. Existing paths are never overwritten by create proposals.
 
+    Dataset drafts: after edit_dataset_file(review), use use_draft=True and omit
+    updated_content/replacements. The official CLI saves that exact reviewed copy.
+    This mode requires an active dataset task and does not affect model proposals.
     Unified proposal tool for dataset, model and general changes. Supply either
     FULL updated_content, or replacements [{start_line, end_line, new_lines}] for
     existing files. Ranges are inclusive 1-based ORIGINAL lines; read numbered
@@ -350,6 +354,8 @@ Python proposals must compile with the running Python version; no code is
 executed/imported. This does not check dependencies or program correctness.
 """
     print(f"[DEBUG][patch_preview] Preparing proposal: {repo_name}/{file_path}", flush=True)
+    if use_draft:
+        return {'ok': False, 'error': 'use_draft requires the official agent dataset dispatcher; no proposal was saved'}
     try:
         operation = _normalize_operation(operation)
         if (updated_content is None) == (replacements is None):

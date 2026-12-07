@@ -51,7 +51,7 @@ Repositories are direct children of the project's `repos/` directory. Ask the ag
 
 For code changes, the agent saves a proposal with a unique Patch ID. You can request revisions or restore an earlier proposal. Before applying a patch, the CLI displays the complete saved diff and asks for Y/N confirmation.
 
-To add a dataset, describe the repository, dataset and intended experiment in plain language. The agent first examines repository execution evidence and traces the relevant data and training flow. Dataset tools manage the analysis, task, CPU validation and application status. All code proposals use the shared `preview_patch`; the CLI associates them with the matching dataset task automatically. CPU checks run in a temporary copy after execution consent, using real local data without downloads or installations. Missing inputs are reported as blocked. These bounded checks do not establish full training or experiment correctness. You review and approve each file separately. Task histories are lost when the process exits.
+To add a dataset, describe the repository, dataset and intended experiment in plain language. The agent traces the actual source flow and edits task-scoped in-memory source copies with `edit_dataset_file`. It rereads the final copies and saves them through the shared `preview_patch(use_draft=True)`. Checks cover source integrity and Python syntax, not runtime correctness. Dataset CPU tools are disabled in the current agent; no Docker setup is required. You review and approve each file separately. Tasks and drafts are lost when the process exits. Model integration retains its existing smoke-test workflow.
 
 To add a model, describe the repository and model name. `add_model` inspects model-selection code, reuses an existing definition or a supported template, or accepts a full model module supplied by the agent. It prepares model and registration changes and runs a scratch-copy smoke test before saving proposals. Review the returned results and approve each file through the same CLI confirmation flow. A smoke test does not establish successful training or experiment correctness.
 
@@ -78,6 +78,8 @@ langchain_agent/
 │   ├── list_datasets.py
 │   ├── inspect_repo.py
 │   ├── add_dataset.py
+│   ├── dataset_steps.py       # Small agent-facing dataset tools
+│   ├── dataset_draft.py       # Cumulative source copies and review receipts
 │   ├── patch_store.py
 │   ├── patch_utils.py
 │   ├── patch_preview.py
@@ -106,8 +108,7 @@ langchain_agent/
 | `apply_patch(patch_id)` | Apply saved bytes after approval and validation |
 | `add_dataset(...)` | Start/query dataset tasks, discover workflow evidence and read numbered original lines with pagination |
 | `record_dataset_analysis(...)` | Save the integration analysis and unresolved research questions |
-| `configure_dataset_validation(...)` | Configure existing component interfaces and real local inputs |
-| `validate_dataset(...)` | Run bounded CPU data-flow and regression checks on the latest proposed batch |
+| `edit_dataset_file(...)` | Read/edit/review a cumulative dataset source copy by symbol or exact current fragment; no repository writes or runtime execution |
 | `add_model(...)` | Inspect model-selection code, prepare model and registration proposals, and run a scratch-copy smoke test |
 
 | Patch module | Main functions |
@@ -137,9 +138,11 @@ Model smoke tests run in a scratch copy and depend on the repository's dependenc
 
 ### Dataset integration workflow
 
-Dataset analysis, proposal storage and CPU validation are separate steps. The agent uses one shared proposal tool; there is no separate dataset preview tool in the registry.
+The current dataset workflow is analysis, cumulative source editing, final source review, proposal storage and optional user-approved application. The agent uses one shared proposal tool; there is no separate dataset preview tool in the registry. `configure_dataset_validation` and `validate_dataset` remain internal legacy helpers but are not registered for the agent. Dataset execution/contract repair continuations are disabled.
 
-The minimum deliverable across repositories is a reviewable, versioned dataset integration proposal checked for Python syntax and file integrity. The agent traces the actual repository workflow and saves minimal changes first. CPU validation is optional and is attempted only when requested and supported by existing interfaces. An unsupported runner interface is reported as execution not verified; it does not require refactoring into a factory or block proposal storage. Syntax checks do not establish that training or evaluation works. User-requested application shows the saved diff and CPU verification status, then requires direct CLI Y/N confirmation. A passing CPU test is not an application prerequisite; approval, version/hash, path and no-overwrite checks remain enforced.
+The deliverable is a reviewable, versioned dataset integration proposal checked for Python syntax and file integrity. Start with the smallest viable change and expand only when source evidence requires it. `edit_dataset_file(read)` starts a session/task-scoped copy from the latest saved proposal, or the real source when none exists. `replace_symbol` replaces one complete function/class (qualified names such as `Box.method` are supported); `replace_text` replaces one exact fragment of the current copy. LF/CRLF are treated equivalently without decoding literal string escapes. Successful edits accumulate; failed edits retain the last valid copy. Repository files are untouched. There is no shell or test execution.
+
+After edits, use `edit_dataset_file(review)` for every changed file. It returns the complete candidate, original-to-candidate diff, and a source-review checklist covering entry selection, loading, transforms/shapes/labels, original wrappers/attacks, model/loss, cross-file imports/calls and evaluation. This is evidence for agent/human review, not automated semantic certification. Each edit invalidates the prior review receipt. `preview_patch(use_draft=True)` saves the reviewed bytes without asking the model to reserialize the file or supply line ranges. Subsequent draft edits retain earlier changes and saved ancestry; outside proposal changes require an explicit reload. Hash/path/size/no-overwrite and Y/N application checks remain enforced. Legacy full-file/range previews remain compatible, including `add_model`. None of these checks establish that training or evaluation works.
 
 A complete file read covers line-range proposals for the same file/hash; a second numbered read is not required. Partial reads may cover a larger interval than the edit, or contiguous pages, provided every modified line is covered at the same hash. Unseen lines, stale contents, invalid ranges and Python syntax errors remain rejected.
 
@@ -161,13 +164,14 @@ After two dataset range-proposal failures for the same file in a turn (argument-
 
 For an explicit request to save a proposal, a single active task with zero patches, no recorded blocker and no unresolved research questions gets one bounded continuation if the model stops at planning. Analysis-only and negated save requests are excluded. If no proposal is saved after that reminder, the CLI response marks the save incomplete instead of claiming completion or asking for the same permission again. This reminder does not authorize application or execution.
 
+Explicit revisions of a single existing dataset task also compare saved batch revision/Patch IDs before and after the turn. If unchanged, with no recorded blocker or unresolved questions, the runtime allows one shared bounded continuation; old proposals do not count as a newly saved revision. Model operations and cancelled applications are excluded. If still unchanged, the response reports an unconfirmed revision and retains any model explanation as unverified text. Empty or reasoning-only final replies are replaced with store-derived Patch IDs/application counts and an explicit missing-explanation notice. This does not establish semantic completeness, identify the provider's cause of a blank response, or allow execution/application automatically.
+
 | Action | Behavior |
 | --- | --- |
 | `add_dataset(plan/inspect_workflow)` | Return repository execution evidence and candidate entry points; the agent follows the relevant source calls before proposing changes. |
 | `record_dataset_analysis` | Save analysis incrementally. Omitted areas/fields are retained; missing evidence remains pending with correction guidance. Incomplete analysis does not block proposal storage. |
 | `preview_patch` | Save full contents or edits identified by original inclusive line ranges. Redundant legacy `text` metadata is ignored with a warning when `new_lines` is supplied; unknown fields remain rejected. Runtime retains other file proposals and records revisions. Pending analysis is reported, not treated as validation. No target files are written and no code logic is certified. |
-| `configure_dataset_validation` | Optional: select existing supported interfaces, original dataset regressions and real local inputs after saving proposals. Unsupported interfaces return explicit limitations; do not restructure a repository merely for the runner. |
-| `validate_dataset` | Check real data loading, transformations/wrappers, batches, forward/loss/backward/update and regressions. Component-adapter results do not verify CLI linkage. |
+| `edit_dataset_file` | Read, edit and review cumulative source copies. `create` supports new files; `reload` discards unsaved edits and reads the latest proposal/base. No live writes or runtime tests. |
 | `add_dataset(status)` | Report proposals, application state and the latest validation result. |
 
 Unresolved questions are retained in the task and block preview creation. After discussing them with the user, the agent submits `open_questions=[]` and records the agreed choices in the integration summary.
@@ -182,7 +186,7 @@ When revising a proposal, submit only files being changed or added. The next bat
 
 Each new Patch ID requires CLI approval. Retained applied patches must not be applied again. Applying only some files reports `partially_applied_unverified`; applying all files in the latest complete batch reports `code_applied_unverified`. Neither status certifies a working experiment, and multi-file application is not atomic.
 
-This first version manages the proposal workflow rather than automatically producing a verified dataset integration. It does not enforce complete-read evidence, structured requirement compliance or cross-file interface correctness. Dataset-related edits can still use `preview_patch` directly, so the dataset workflow is not mandatory. Review the proposed code and manually validate it before treating the integration as complete.
+This version manages proposals rather than producing a runtime-verified dataset integration. The official CLI enforces source/hash visibility for legacy previews and current-revision review for draft saves. It does not establish complete requirement compliance or cross-file interface correctness. Read the final code and manually validate it before treating the integration as complete.
 
 ### Complete reads and previews
 
@@ -219,6 +223,12 @@ Application checks approval and hash, stages saved bytes in the same directory, 
 If writing succeeds but status update fails, `ok=false, file_written=true` means the file changed but bookkeeping did not finish. Inspect the file/record before retrying. Normal success is `ok=true, status=applied`.
 
 ## Current scope and limits
+
+### Offline checks
+
+Run `python -B -m unittest discover -s tests` from the project root with the development environment activated. These tests use fixtures and scripted model responses; they do not call a paid model API or establish real-model integration reliability. `demo_patch_workflow.py` is an offline confirmation demo used by the test suite.
+
+Manual server testing completed the added DeepLIFT CIFAR-10 training, conversion, prediction-equivalence check and contribution plotting, and the Certified_Watermarks Fashion-MNIST noise/simple training, distil_hard attack and certification execution paths. These are selected-path runtime observations, not scientific validation or full regression coverage. Research repositories and their applied edits live under ignored `repos/`; committing this agent project does not include those edits.
 
 - One existing or new UTF-8 file per patch; original/proposed content each limited to 500,000 bytes. New files require an existing parent directory. Deletion, rename and multi-file application transactions are not supported.
 - Extensions: `.py`, `.yaml`, `.yml`, `.json`, `.toml`, `.ini`, `.cfg`, `.md`, `.txt`. Hidden paths, private-key names, links/junctions, unsafe Windows paths and targets outside the repository are rejected.

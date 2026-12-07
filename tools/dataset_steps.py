@@ -16,16 +16,17 @@ from .dataset_discovery import discover_workflow
 from .inspect_repo import get_repo_root
 
 
-from .patch_preview import ExactReplacement, LineRangeEdit, assemble_replacements
+from .patch_preview import LineRangeEdit, assemble_replacements
 
 
 DATASET_TOOL_NAMES = frozenset({
-    'add_dataset', 'record_dataset_analysis', 'configure_dataset_validation', 'validate_dataset',
+    'add_dataset', 'record_dataset_analysis', 'edit_dataset_file',
 })
 
 
 def dataset_stage(name, arguments):
     return {'record_dataset_analysis': 'record_analysis',
+            'edit_dataset_file': 'edit',
             'configure_dataset_validation': 'configure_contract', 'preview_patch': 'preview',
             'preview_dataset_file': 'preview', 'validate_dataset': 'smoke_test'}.get(
                 name, arguments.get('action', 'plan') if name == 'add_dataset' else None)
@@ -50,19 +51,11 @@ def _compact(result, *, show_diff=False):
     if result.get('open_questions'):
         next_action = 'Discuss research questions with the user; record the resolution before proposing code.'
     elif not result.get('analysis_complete'):
-        next_action = 'Analysis is pending but does not block preview_patch. Read the real source and save requested minimal proposals now; report unknowns without inventing evidence. Do not ask again for permission already given to save.'
+        next_action = 'Analysis is pending but does not block proposals. Read/edit cumulative copies with edit_dataset_file, review each final file, then preview_patch(use_draft=True). Report unknowns without inventing evidence or asking again for permission already given.'
     elif not result.get('patches'):
-        next_action = 'Complete-read the actual source, then preview_patch with full content or range edits. A complete read covers range edits without a second read_lines call. Create uses full updated_content.'
-    elif not result.get('integration_contract'):
-        next_action = 'Show saved syntax-checked proposals and pending limitations. CPU validation is optional: only when requested, configure an existing supported interface. Do not refactor merely for the runner.'
-    elif result.get('automatic_test_status') == 'passed':
-        next_action = 'Show the tested result; apply only on user request and separate Y/N approval.'
-    elif result.get('automatic_test_status') == 'blocked':
-        next_action = 'Stop and explain the recorded blocker. Do not install/download or fabricate inputs.'
-    elif result.get('automatic_test_status') == 'failed':
-        next_action = 'Read latest_cpu_result, revise the relevant files, and rerun validate_dataset within the repair budget.'
+        next_action = 'Read/edit the actual source with edit_dataset_file, review each final copy, then preview_patch(use_draft=True). Earlier draft edits are retained. Dataset runtime execution is disabled.'
     else:
-        next_action = 'Show saved proposals. If execution verification is requested and supported, inspect real inputs then validate_dataset. Otherwise report execution not verified.'
+        next_action = 'Review the saved source/diffs and report unresolved integration issues. Dataset CPU testing is disabled. Apply only on user request and separate CLI Y/N approval; runtime correctness is unverified.'
     compact['workflow_next_action'] = next_action
     return compact
 
@@ -71,7 +64,7 @@ def _compact(result, *, show_diff=False):
 def dataset_task(
     repo_name: str,
     dataset_name: str,
-    action: Literal['plan', 'status', 'read_lines', 'inspect_workflow', 'inspect_contract', 'inspect_data', 'reset_smoke_tests'] = 'plan',
+    action: Literal['plan', 'status', 'read_lines', 'inspect_workflow', 'inspect_contract', 'inspect_data'] = 'plan',
     task_description: str = '',
     entry_file: str = '',
     session_id: str = '',
@@ -93,10 +86,10 @@ def dataset_task(
     not a workflow failure. Complete-read is still required before proposing edits.
     Never guess main.py or choose the first filename in the overview.
     inspect_data: report configured missing files without executing code.
-    reset_smoke_tests: only on user request; requires terminal consent.
     This tool does not accept code or validation settings. Use the separate
-    record_dataset_analysis, configure_dataset_validation, preview_patch
-    and validate_dataset steps. The CLI supplies session_id; do not invent IDs.
+    record_dataset_analysis, edit_dataset_file, preview_patch
+    steps. CPU validation is not exposed in the current agent workflow.
+    The CLI supplies session_id; do not invent IDs.
     """
     selection_needed = False
     if action == 'inspect_contract':
@@ -288,8 +281,8 @@ def save_dataset_proposal(
     supplies expected_hash from that read. Direct callers supply the real hash.
     For create the file must be absent, expected_hash empty, parent already present.
     Other task files are retained in the batch. No semantic checks, repository
-    imports, execution, approval or target-file writes occur here. Use
-    validate_dataset after ALL required files are saved.
+    imports, execution, approval or target-file writes occur here. Dataset CPU
+    execution is disabled in the agent workflow; report runtime unverified.
     """
     task = service.invoke(dict(repo_name=repo_name, dataset_name=dataset_name,
                               session_id=session_id, action='status', task_id=task_id))
@@ -369,4 +362,7 @@ def validate_dataset(
         session_id=session_id, action='smoke_test', timeout_seconds=timeout_seconds)))
 
 
-DATASET_STEP_TOOLS = [dataset_task, record_dataset_analysis, configure_dataset_validation, validate_dataset]
+from .dataset_draft import edit_dataset_file
+
+# Legacy CPU helpers remain importable for offline tests, not callable by the agent.
+DATASET_STEP_TOOLS = [dataset_task, record_dataset_analysis, edit_dataset_file]

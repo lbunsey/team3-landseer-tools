@@ -36,7 +36,9 @@ SYSTEM_PROMPT = """
         from overview excerpts. If the file exceeds your context or output
         capacity, explain the limitation instead of submitting partial content.
         In the official CLI, omit expected_hash in preview_patch modifications: runtime fills it from this conversation's complete inspect_repo
-        read. Never invent or use placeholders for hashes. Create keeps hash empty.
+        read. Dataset drafts instead use edit_dataset_file(read) to capture the exact
+        base, then review the cumulative copy before preview_patch(use_draft=True).
+        Never invent or use placeholders for hashes. Create keeps hash empty.
     11. Use the shared preview_patch for dataset, model and general changes; show saved Patch IDs and diffs. For a
         requested saved proposal, actually call preview_patch; it needs no application
         approval. A handwritten diff has no Patch ID and is not a saved proposal.
@@ -45,8 +47,8 @@ SYSTEM_PROMPT = """
         For a revision use parent_patch_id. Use restore_patch_proposal to revisit an
         old proposal; this creates a new version requiring fresh approval.
     12. Call apply_patch when the user requests application. It pauses for
-        direct CLI Y/N confirmation even when CPU validation has not run or failed;
-        passing CPU validation is optional, not an application prerequisite.
+        direct CLI Y/N confirmation. Dataset runtime testing is disabled;
+        syntax-checked proposals are not certified integrations.
         Chat text is not approval. After a
         cancellation do not retry unless the user asks again. Report success
         only when the tool returns ok=true. file_written=true with ok=false
@@ -66,19 +68,23 @@ SYSTEM_PROMPT = """
         Save known analysis incrementally with record_dataset_analysis. Pending
         analysis does not block code proposals; do not fabricate evidence or
         repeatedly query status instead of doing the requested work.
-        When asked to save/propose changes, actually call preview_patch in this
-        turn without asking again. Use minimal original-coordinate range edits
-        or actual complete updated_content. A complete read covers ranges;
-        read_lines is optional for locating boundaries. Keep unchanged statements
-        in replacement blocks and submit all intended file edits together.
+        For dataset edits use edit_dataset_file(read), then replace_symbol with
+        one COMPLETE function/class or replace_text for a small exact fragment
+        of the CURRENT draft. Edits accumulate across calls; no manual line numbers.
+        Read back drafts when needed. Prefer the smallest viable change; expand
+        only when source evidence shows it necessary. Do not rewrite whole files.
+        After all edits, review EACH changed file with edit_dataset_file(review).
+        Follow the returned source checklist across files: entry/selection, loaders,
+        transforms/shapes/labels, original wrappers/attacks, model/loss classes,
+        imports/calls and evaluation. Explain unresolved points without inventing tests.
+        Save each reviewed file with preview_patch(use_draft=True), omitting source
+        content, ranges and hash. Do it in this turn when requested; no repeated consent.
         Syntax errors are rejected. Saved proposals have static_review findings;
         inspect their source evidence and revise through preview_patch, not prose.
         Report unresolved findings; no findings is not a correctness certificate.
         The CLI displays exact stored diffs independently of your summary.
-        CPU validation is optional. Only when requested use an existing supported
-        interface with configure_dataset_validation, inspect_data, validate_dataset.
-        Do not refactor solely for the runner. Unsupported interfaces/missing real
-        data or dependencies mean execution unverified/blocked, not success.
+        Dataset CPU validation is disabled in this workflow. Do not configure
+        contracts, invent factories/test scripts, or attempt runtime execution.
         Do not generate fake replacement tests, download/install, execute training
         or apply without user authorization. For dataset-only tasks reuse models;
         do not call add_model. User-requested application uses apply_patch and
@@ -296,7 +302,7 @@ def build_agent(model=None):
                 # Unsupported optional execution must not invalidate a saved proposal.
                 self.dataset_operation_errors.pop(self.turn_key(request.runtime), None)
                 stage = None
-            if stage in {'record_analysis', 'configure_contract', 'preview', 'smoke_test'}:
+            if stage in {'record_analysis', 'edit', 'configure_contract', 'preview', 'smoke_test'}:
                 key = self.turn_key(request.runtime)
                 if error:
                     self.dataset_operation_errors[key] = str(error)
@@ -489,8 +495,10 @@ def build_agent(model=None):
                         error='Invalid tool arguments: ' + '; '.join(v['field'] + ': ' + v['issue'] for v in short_fields),
                         fields=short_fields, total_errors=len(fields),
                         note='Fix these fields. Do not invent source code or evidence. No task changes or code execution occurred.')
-                    if name == 'add_dataset' and args.get('action') in {'preview', 'configure_contract', 'smoke_test'}:
-                        payload['use_tool'] = {'preview': 'preview_patch', 'configure_contract': 'configure_dataset_validation', 'smoke_test': 'validate_dataset'}[args['action']]
+                    if name == 'add_dataset' and args.get('action') == 'preview':
+                        payload['use_tool'] = 'preview_patch'
+                    elif name == 'add_dataset' and args.get('action') in {'configure_contract', 'smoke_test', 'reset_smoke_tests'}:
+                        payload['note'] = 'Dataset CPU testing is disabled. Do not configure or execute legacy tests; use edit_dataset_file and preview_patch for source proposals.'
                     if name == 'preview_patch':
                         payload['content_requirement'] = 'For modify read_lines then submit replacements with start_line/end_line/new_lines. Never copy old source. Otherwise updated_content must be actual COMPLETE source. Supply exactly one mode.'
                         payload['repair_instruction'] = ('Keep repo_name/session_id/file_path at the top level only. Each replacement has start_line, end_line, new_lines; every new_lines item must be a string. Do not put code or field labels into JSON keys. Submit a small complete statement/block, using real ORIGINAL source coordinates; do not guess ranges or manually double-escape source.')
@@ -508,6 +516,26 @@ def build_agent(model=None):
                         payload['diagnostic'] = save_invalid_tool_call(session, name, args, fields)
                     except (OSError, ValueError):
                         payload['diagnostic_saved'] = False
+                    result = ToolMessage(content=json.dumps(payload, ensure_ascii=False), name=name,
+                                         tool_call_id=call['id'], status='error')
+                    self.observe_result(request, result)
+                    return result
+            if not error and name == 'preview_patch' and args.get('use_draft'):
+                try:
+                    if dataset_task is None:
+                        raise ValueError('use_draft requires a matching active dataset task')
+                    if args.get('updated_content') is not None or args.get('replacements') is not None:
+                        raise ValueError('use_draft saves the reviewed copy; omit updated_content and replacements')
+                    from tools.dataset_draft import export_draft
+                    args.update(export_draft(session, args['repo_name'], args['file_path'], dataset_task['task_id']))
+                except (ValueError, KeyError, TypeError, OSError) as exc:
+                    payload = dict(ok=False, error_code='dataset_draft_not_ready', error=str(exc),
+                                   repository_written=False, runtime_verified=False)
+                    if dataset_task is not None:
+                        payload['next_call'] = dict(name='edit_dataset_file', args=dict(
+                            repo_name=args['repo_name'], file_path=args['file_path'],
+                            task_id=dataset_task['task_id'],
+                            action='review' if 'before saving this revision' in str(exc) else 'read'))
                     result = ToolMessage(content=json.dumps(payload, ensure_ascii=False), name=name,
                                          tool_call_id=call['id'], status='error')
                     self.observe_result(request, result)
@@ -617,6 +645,9 @@ def build_agent(model=None):
                     result = handler(bound_request)
             else:
                 result = handler(bound_request)
+            if name == 'preview_patch' and args.get('use_draft') and dataset_task is not None and payload.get('ok'):
+                from tools.dataset_draft import mark_saved
+                mark_saved(session, args['repo_name'], args['file_path'], dataset_task['task_id'], payload['patch_id'])
             self.observe_result(request, result)
             if testing and isinstance(result, ToolMessage) and isinstance(result.content, str):
                 try:
@@ -695,12 +726,7 @@ reconfirmed after a failed write. No file I/O or model invocation occurs here.
                     if review['file_path'] == record.file_path:
                         for issue in review.get('issues', []):
                             print(f"Static review [{issue['code']}]: {issue['message']}")
-        from tools.dataset_testing import assert_tested
-        try:
-            assert_tested(patch_id)
-            print('CPU validation: current batch passed.')
-        except (ValueError, OSError, KeyError):
-            print('CPU validation: no current passing result. Applying does not verify runtime correctness.')
+        print('Dataset runtime validation is disabled. Applying does not verify runtime correctness.')
     print("\n--- Saved diff (complete) ---")
     print(record.diff, end="" if record.diff.endswith("\n") else "\n", flush=True)
     print("--- End of saved diff ---", flush=True)
@@ -754,19 +780,46 @@ def confirmed_repository_from_messages(messages):
     return None
 
 
+def requests_proposal_revision(text):
+    """Conservative revision intent; discussion alone must not authorize edits."""
+    import re
+    if re.search(r'(?i)\b(?:explain|describe|how to|how do|how can)\b|解釋|如何|怎麼', text):
+        if not re.search(r'(?i)\bactually\b|請實際|直接修|並儲存|並保存', text):
+            return False
+    for match in re.finditer(r'(?i)\b(?:revise|fix|correct|update)\b|修訂|修正|更正|修改|補上', text):
+        prefix = text[max(0, match.start() - 24):match.start()]
+        if not re.search(r"(?i)(?:do not|don't|without|not yet)\s*$|(?:不要|不需|先別|不用|尚未)\s*$", prefix):
+            return True
+    return False
+
+
+def visible_reply_text(message):
+    """Ignore reasoning-only blocks when deciding whether the user got a reply."""
+    content = getattr(message, 'content', '')
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return '\n'.join(block['text'] for block in content
+                         if isinstance(block, dict) and block.get('type') == 'text'
+                         and isinstance(block.get('text'), str)).strip()
+    return ''
+
+
 def run_agent_turn(agent, user_input: str, session_id: str) -> dict:
     """Submit only a new message, handling each apply interrupt via direct CLI input."""
     from langgraph.types import Command
     import re
 
-    from tools.add_dataset import runtime_test_snapshot, runtime_repair_request, runtime_task_summaries, prepare_natural_dataset_request
+    from tools.add_dataset import runtime_task_summaries, prepare_natural_dataset_request
     config = {"configurable": {"thread_id": session_id, "dataset_turn_id": uuid4().hex}, "recursion_limit": 60}
-    before = runtime_test_snapshot(session_id)
     previous_messages = []
     if callable(getattr(agent, 'get_state', None)):
         previous_messages = agent.get_state(config).values.get('messages', [])
     routed = prepare_natural_dataset_request(
         user_input, session_id, context_repo=confirmed_repository_from_messages(previous_messages))
+    baseline_proposals = {task['task_id']: (task['batch_revision'], tuple(task['patch_ids']))
+                          for task in runtime_task_summaries(session_id)}
+    revision_requested = requests_proposal_revision(user_input)
     explicit_model_request = re.search(
         r'(?i)\b(?:add|integrate|register)\s+(?:(?:a|an|the|new)\s+)?(?:[\w-]+\s+)?model\b|'
         r'(?:新增|加入|整合|切換|更換|改用)(?:一個|新的)?[A-Za-z0-9 _-]{0,32}(?:模型|model)', user_input)
@@ -778,13 +831,12 @@ def run_agent_turn(agent, user_input: str, session_id: str) -> dict:
             f"\n[Application-managed dataset workflow] Task {task['task_id']} is already created for "
             f"{task['repo_name']}/{task['dataset_name']}. Continue this task; do not ask the user to name tools or IDs. "
             "Discover evidence-backed entry points and trace the relevant source flow first. "
-            "Save analysis and all necessary code proposals using shared preview_patch first. CPU validation is optional; "
-            "attempt it only when requested and an existing interface is supported. Do not refactor solely for the runner. Never generate replacement test programs. "
+            "Use edit_dataset_file to read/edit cumulative source copies, review each changed file, then save via preview_patch(use_draft=True). "
+            "Dataset CPU testing is disabled. Never generate factories or replacement tests for the old runner. "
             "Honor user limits and keep independent model requests on their own workflow."
         )
     result = agent.invoke({"messages": [HumanMessage(content=request_text)]}, config=config)
     cancelled = set()
-    repair_continuations = 0
     save_continuation_used = False
     while True:
         while result.get("__interrupt__"):
@@ -815,10 +867,45 @@ def run_agent_turn(agent, user_input: str, session_id: str) -> dict:
                         })
                 resumes[interruption.id] = {"decisions": decisions}
             result = agent.invoke(Command(resume=resumes), config=config)
-        followup = runtime_repair_request(session_id, before)
         messages = result.get("messages", [])
         stopped = bool(messages and getattr(messages[-1], "additional_kwargs", {}).get("workflow_stop"))
-        if (messages and not stopped and followup is None and requests_saved_proposal(user_input)
+        tasks = runtime_task_summaries(session_id)
+        pending = tasks[0] if len(tasks) == 1 else None
+        request_index = next((i for i in range(len(messages) - 1, -1, -1)
+                              if isinstance(messages[i], HumanMessage) and messages[i].content == request_text),
+                             len(previous_messages) - 1)
+        model_operation = any(getattr(m, 'tool_call_id', None) and getattr(m, 'name', None) == 'add_model'
+                              for m in messages[request_index + 1:])
+        revision_stalled = bool(pending and pending['saved_patches'] > 0 and revision_requested
+            and not explicit_model_request and not model_operation
+            and baseline_proposals.get(pending['task_id']) ==
+                (pending['batch_revision'], tuple(pending['patch_ids'])))
+        if (messages and revision_stalled and not stopped and not pending.get('open_questions')
+                and not cancelled
+                and not getattr(messages[-1], 'additional_kwargs', {}).get('dataset_operation_error')):
+            if not save_continuation_used:
+                save_continuation_used = True
+                print('[DEBUG][agent] Retrying explicitly requested proposal revision (1/1)...', flush=True)
+                result = agent.invoke({'messages': [HumanMessage(content=(
+                    '[Application progress check] The user requested a REVISION, but the saved batch and Patch IDs '
+                    'are unchanged in this turn. Status queries and explanations do not save revisions. '
+                    f"Continue task {pending['task_id']} for {pending['repo_name']}/{pending['dataset_name']}; "
+                    'read the current copy with edit_dataset_file, make the requested source changes, review, '
+                    'then save with preview_patch(use_draft=True). Do not recreate the task or resend old IDs as new work. '
+                    'If no changes are necessary or a concrete blocker prevents them, explain the source evidence. '
+                    'Honor the original scope; do not apply, execute, download, install or start CPU tests.'))]}, config=config)
+                continue
+            from langchain_core.messages import AIMessage
+            ids = ', '.join(pending['patch_ids'])
+            explanation = visible_reply_text(messages[-1])
+            result = {**result, 'messages': list(messages[:-1]) + [AIMessage(
+                content='No new proposal revision was saved in this turn after one bounded continuation. '
+                        'The requested revision is not confirmed complete. Existing Patch IDs remain: ' + ids
+                        + '. Runtime correctness is not verified.'
+                        + ('\nModel explanation (not independently verified): ' + explanation[:1600] if explanation else ''),
+                additional_kwargs={'proposal_revision_incomplete': True})]}
+            messages = result['messages']
+        if (messages and not stopped and requests_saved_proposal(user_input)
                 and not getattr(messages[-1], 'additional_kwargs', {}).get('dataset_operation_error')):
             tasks = runtime_task_summaries(session_id)
             pending = tasks[0] if len(tasks) == 1 else None
@@ -831,8 +918,8 @@ def run_agent_turn(agent, user_input: str, session_id: str) -> dict:
                         '[Application progress check] The user explicitly requested a SAVED code proposal. '
                         f"Task {pending['task_id']} for {pending['repo_name']}/{pending['dataset_name']} has zero saved patches. "
                         'Analysis prose does not complete that request and no further permission to save is needed. '
-                        'Use actual source/API evidence, complete-read relevant files if needed, then call preview_patch '
-                        'with actual code, preserve existing functionality, and report the saved ID/diff. '
+                        'Use edit_dataset_file to read/edit/review the cumulative candidate, then preview_patch(use_draft=True). '
+                        'Preserve existing functionality and report the saved ID/diff. '
                         'Honor all original limits. Do not apply, download, install, train or start CPU validation. '
                         'If there is a concrete blocker, report it honestly rather than promising future action.'))]}, config=config)
                     continue
@@ -840,11 +927,22 @@ def run_agent_turn(agent, user_input: str, session_id: str) -> dict:
                 result = {**result, 'messages': list(messages[:-1]) + [AIMessage(
                     content='The requested code proposal was not saved after one bounded continuation. No Patch ID exists, no files were applied, and no runtime success is claimed. The model did not complete the authorized save; further retries were stopped.',
                     additional_kwargs={'proposal_save_incomplete': True})]}
-        if stopped or followup is None or repair_continuations >= 3:
-            return {**result, "dataset_status": runtime_task_summaries(session_id)}
-        repair_continuations += 1
-        print(f"[DEBUG][agent] Continuing dataset repair ({repair_continuations}/3)...", flush=True)
-        result = agent.invoke({"messages": [HumanMessage(content=followup)]}, config=config)
+        messages = result.get('messages', [])
+        if messages and not visible_reply_text(messages[-1]) and not getattr(messages[-1], 'tool_calls', None):
+            from langchain_core.messages import AIMessage
+            metadata = getattr(messages[-1], 'response_metadata', {}) or {}
+            finish = str(metadata.get('finish_reason') or metadata.get('stop_reason') or 'unknown')[:80]
+            print(f'[ERROR][agent] Model returned no visible reply (finish_reason={finish}).', flush=True)
+            tasks = runtime_task_summaries(session_id)
+            facts = '; '.join(f"{t['repo_name']}/{t['dataset_name']}: "
+                f"saved Patch IDs [{', '.join(t['patch_ids']) or 'none'}], applied {t['applied_records']}/{t['saved_patches']}"
+                for t in tasks)
+            result = {**result, 'messages': list(messages[:-1]) + [AIMessage(
+                content='The model returned no visible explanation; task completion cannot be inferred from this reply. '
+                        + ('Stored facts: ' + facts + '. ' if facts else '')
+                        + 'No runtime verification is implied.',
+                additional_kwargs={'empty_model_reply': True}, response_metadata=metadata)]}
+        return {**result, "dataset_status": runtime_task_summaries(session_id)}
 
 
 def print_saved_dataset_diffs(summaries, displayed):
@@ -867,7 +965,7 @@ def print_dataset_status(summaries):
     print("[TOOL STATE] Current dataset tasks (stored facts, not model claims):", flush=True)
     for item in summaries:
         print(f"  {item['repo_name']}/{item['dataset_name']} | Task ID: {item['task_id']}")
-        print(f"  Saved patches: {item['saved_patches']} | Smoke test: {item['automatic_test_status']}"
+        print(f"  Saved patches: {item['saved_patches']} | Dataset runtime testing: disabled"
               f" | Applied records: {item['applied_records']}/{item['saved_patches']}")
         if 'completed_analysis_areas' in item:
             pending = ', '.join(item.get('pending_analysis_areas', [])) or 'none'
@@ -888,8 +986,8 @@ def print_dataset_status(summaries):
             print('  Candidate preflight failed; the rejected revision needs code repair. No new candidate was saved.')
         if item["saved_patches"] == 0:
             print("  No candidate patches saved; no successful dataset integration recorded.")
-        elif item["automatic_test_status"] != "passed":
-            print("  Latest candidate has no current passing smoke-test result.")
+        else:
+            print("  Syntax-checked proposal only; runtime correctness is not verified.")
     print(flush=True)
 
 
