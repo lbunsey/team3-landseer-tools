@@ -224,10 +224,6 @@ If writing succeeds but status update fails, `ok=false, file_written=true` means
 
 ## Current scope and limits
 
-### Offline checks
-
-Run `python -B -m unittest discover -s tests` from the project root with the development environment activated. These tests use fixtures and scripted model responses; they do not call a paid model API or establish real-model integration reliability. `demo_patch_workflow.py` is an offline confirmation demo used by the test suite.
-
 Manual server testing completed the added DeepLIFT CIFAR-10 training, conversion, prediction-equivalence check and contribution plotting, and the Certified_Watermarks Fashion-MNIST noise/simple training, distil_hard attack and certification execution paths. These are selected-path runtime observations, not scientific validation or full regression coverage. Research repositories and their applied edits live under ignored `repos/`; committing this agent project does not include those edits.
 
 - One existing or new UTF-8 file per patch; original/proposed content each limited to 500,000 bytes. New files require an existing parent directory. Deletion, rename and multi-file application transactions are not supported.
