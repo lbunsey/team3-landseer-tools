@@ -1,27 +1,30 @@
 """list_datasets: lists the datasets a cloned repo supports (details in the tool docstring below).
 Terminal: python list_datasets.py <repo_name>"""
- 
+
 import ast
+import itertools
+import json
 import os
 import re
 import sys
 import warnings
 from collections import Counter, defaultdict
 from pathlib import Path
- 
+
 from langchain_core.tools import tool
- 
+
 REPOS_DIR = Path(__file__).resolve().parent.parent / "repos"
 SKIP_DIRS = {"venv", "env", "node_modules", "__pycache__", "site-packages", "build", "dist"}
- 
+
 # Kinds of evidence, strongest first, with the label shown to the user.
 # The kinds in STRONG mean "supported"; a dataset with only the others is not printed.
 KINDS = {"loaded": "loaded", "folder": "loaded from a folder named for it", "choices": "argparse choices",
          "list": "dataset list", "branch_load": "loaded inside an if-check",
-         "dir": "folder or path the code takes", "branch": "if-check", "default": "argparse default",
+         "dir": "folder or path the code takes", "datafolder": "folder of data files named for it",
+         "branch": "if-check", "default": "argparse default",
          "path": "named in an argparse flag or path"}
-STRONG = ("loaded", "folder", "choices", "list", "branch_load", "dir")
- 
+STRONG = ("loaded", "folder", "choices", "list", "branch_load", "dir", "datafolder")
+
 NAME_WORDS = {"dataset", "dset", "dataset_name", "dataset_type", "data_name"}   # args.dataset, ...
 LIST_VAR = re.compile(r"(^|_)datasets?(_names?|_list|_choices)?$")               # DATASETS = [...]
 NOT_DATASETS = {"ImageFolder", "DatasetFolder", "VisionDataset", "FakeData", "Dataset", "DatasetDict"}
@@ -42,34 +45,39 @@ LOADER_DEF = re.compile(r"^(?:load|get|read|build|make|prepare)_(.+?)_(?:data|da
 NOT_DATA_WORDS = {"train", "training", "test", "testing", "val", "valid", "validation", "eval", "all", "raw", "batch",
                   "image", "images", "tabular", "text", "custom", "clean", "poisoned", "poison", "backdoor", "new",
                   "full", "small", "subset", "sample", "samples", "default", "local", "user", "my", "mixed"}
+TABULAR_FOLDERS = {"adult", "compas", "german", "kdd", "acs", "jigsaw", "utkface"}   # tabular/text names a folder can carry
+DATA_EXT = {".csv", ".tsv", ".data", ".parquet", ".npz", ".npy", ".pkl", ".h5"}
+CLASS_LOADER = re.compile(r"(.+?)_?(?:data|dataset|dataloader)s?", re.I)           # class CIFAR10Data
+PATH_VAR = re.compile(r"(^|_)(data|dataset|datasets|root)(_?(path|dir|root|folder))?$", re.I)   # data_path = "./datasets/cub200/"
+DATASETS_FOLDER = re.compile(r"(?:^|[/\\])datasets?[/\\]([^/\\]+)", re.I)             # ./datasets/cub200_cropped/
 DIR_SUFFIX = re.compile(r"[-_ ](?:dir|path|root|folder)$", re.I)
 OUTPUT_FLAG = re.compile(r"save|out|log|result|ckpt|checkpoint|model|cache|tmp|work", re.I)   # flags that write, not read
- 
- 
+
+
 # ---------- helpers ----------
- 
+
 def normalize(name):
     """CIFAR-10, CIFAR10 and cifar_10 all become 'cifar10'."""
     return re.sub(r"[^a-z0-9]", "", name.lower())
- 
- 
+
+
 def words(node):
     """An expression as words: args.dataset.lower() -> ['args', 'dataset']."""
     return re.findall(r"\w+", re.sub(r"\.(lower|upper|strip)\(\)", "", ast.unparse(node)))
- 
- 
+
+
 def strings(node):
     """The string constants in a literal: 'a', ['a', 'b'] or {'a': ...}."""
     items = node.elts if isinstance(node, (ast.List, ast.Tuple, ast.Set)) else \
         node.keys if isinstance(node, ast.Dict) else [node]
     return [i.value for i in items if isinstance(i, ast.Constant) and isinstance(i.value, str)]
- 
- 
+
+
 def named_in(text):
     """Dataset names inside a path or flag string: 'data/tiny-imagenet-200/' -> ['tiny-imagenet']."""
     return [m.group(1) for rx in (VARIANT_NAMES, README_NAMES) for m in rx.finditer(text)]
- 
- 
+
+
 def exact_names(text, is_flag=False, plain=True):
     """Dataset names that a flag or a path names as a whole folder: 'data/imagenet_r/' -> ['imagenet_r'],
     '--imagenet-r-dir' -> ['imagenet-r']. plain=False keeps only shifted copies (CIFAR-10-C, ImageNet-R)."""
@@ -81,52 +89,52 @@ def exact_names(text, is_flag=False, plain=True):
                 found.append(cand)
                 break
     return found
- 
- 
+
+
 def is_variant_var(node):
     """True for args.target_attr, cfg.subset, variant, ..."""
     w = [] if isinstance(node, ast.Constant) else [x.lower() for x in words(node)]
     return bool(w) and w[-1] in VARIANT_WORDS
- 
- 
+
+
 def is_dataset_var(node):
     """True for args.dataset, opt.dataset.lower(), cfg['dataset']['name'], dataset_name, ..."""
     w = [] if isinstance(node, ast.Constant) else [x.lower() for x in words(node)]
     return bool(w) and bool({w[-1], "_".join(w[-2:])} & NAME_WORDS)
- 
- 
+
+
 # ---------- scanning ----------
- 
-def scan_python(path, rel, found, generic, variants):
+
+def scan_python(source, rel, found, generic, variants):
     """Record every dataset name found in one Python file (generic folder loaders go in `generic`,
     values of flags like target_attr in `variants`)."""
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")   # the scanned repo's own warnings are not ours
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+            tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return                                # e.g. Python 2 code
- 
+
     def add(name, kind, node):
         if re.fullmatch(r"[A-Za-z][\w\-.]{1,30}", name) and normalize(name) not in NOT_NAMES:
             found[normalize(name)][kind].append((rel, node.lineno))
             found[normalize(name)]["spelling"].append((name, kind))   # as written, e.g. bank_marketing
- 
+
     # names bound to torchvision.datasets or its classes -> the real name (aliases included: IF -> ImageFolder)
     imported = {a.asname or a.name.split(".")[-1]: a.name.split(".")[-1]
                 for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
                 for a in n.names if "datasets" in f"{getattr(n, 'module', '')}.{a.name}"}
- 
+
     func_of = {}                                               # node -> name of the function it sits in (nearest wins)
     for fn in ast.walk(tree):
         if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for n in ast.walk(fn):
                 func_of[id(n)] = fn.name
- 
+
     def add_variant(flag, name, node):
         if re.fullmatch(r"[A-Za-z][\w\-.]{1,30}", name) and normalize(name) not in NOT_NAMES:
             variants[(flag, func_of.get(id(node), ""), rel)][name].append((rel, node.lineno))
- 
+
     def is_loader_call(call):
         """True for load_acs_data(...), DataLoader(...), datasets.CelebA(...), ImageFolder(...)."""
         w = words(call.func)
@@ -136,7 +144,7 @@ def scan_python(path, rel, found, generic, variants):
         torchvision = w[0] in imported or "datasets" in w
         return (bool(LOADER_CALL.search(w[-1])) and not NOT_LOADER.search(w[-1])) or \
             (torchvision and (cls in GENERIC_LOADERS or (cls[:1].isupper() and cls not in NOT_DATASETS)))
- 
+
     def compared(cmp):
         """The dataset names a comparison tests: args.dataset == "cifar10" -> ["cifar10"]."""
         sides, names = [cmp.left] + cmp.comparators, []
@@ -145,7 +153,7 @@ def scan_python(path, rel, found, generic, variants):
                 if is_dataset_var(var):
                     names += strings(values)
         return names
- 
+
     for node in ast.walk(tree):
         if isinstance(node, ast.If):                           # if args.dataset == "acs": return load_acs_data()
             calls = [c for s in node.body for c in ast.walk(s) if isinstance(c, ast.Call)]
@@ -153,12 +161,12 @@ def scan_python(path, rel, found, generic, variants):
                 for cmp in (c for c in ast.walk(node.test) if isinstance(c, ast.Compare)):
                     for name in compared(cmp):
                         add(name, "branch_load", cmp)
- 
+
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):   # def load_census_income_kdd_data(...)
             m = LOADER_DEF.match(node.name)
             if m and not all(w in NOT_DATA_WORDS for w in m.group(1).lower().split("_")):
                 add(m.group(1), "loaded", node)
- 
+
         elif isinstance(node, ast.Compare):                    # if args.dataset == "cifar10"
             sides = [node.left] + node.comparators
             for op, a, b in zip(node.ops, sides, sides[1:]):
@@ -170,33 +178,44 @@ def scan_python(path, rel, found, generic, variants):
                     elif is_variant_var(var):                  # if target_attr == "income"
                         for name in strings(values):
                             add_variant(words(var)[-1].lower(), name, node)
- 
+
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):    # DATASETS = ["cifar10", "stl10"]
             targets = getattr(node, "targets", None) or [node.target]
+            if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) \
+                    and any(PATH_VAR.search((words(t) or [""])[-1]) for t in targets):   # data_path = "./datasets/cub200_cropped/"
+                m = DATASETS_FOLDER.search(node.value.value)
+                if m and not OUTPUT_FLAG.search(m.group(1)):
+                    add(m.group(1), "dir", node)
             if isinstance(node.value, (ast.List, ast.Tuple, ast.Set, ast.Dict)) \
                     and any(LIST_VAR.search((words(t) or [""])[-1].lower()) for t in targets):
                 for name in strings(node.value):
                     add(name, "list", node)
- 
+
         elif isinstance(node, ast.Dict):                       # {"dataset": ["cifar10", "gtsrb"]}
             for key, value in zip(node.keys, node.values):
                 if isinstance(key, ast.Constant) and isinstance(key.value, str) \
                         and LIST_VAR.search(key.value.lower()) and isinstance(value, (ast.List, ast.Tuple, ast.Set)):
                     for name in strings(value):
                         add(name, "list", node)
- 
+
         elif isinstance(node, ast.ClassDef):                   # class MySet(datasets.ImageFolder):
+            m = CLASS_LOADER.fullmatch(node.name)              # class CIFAR10Data: reads the CIFAR10 files
+            if m and README_NAMES.fullmatch(m.group(1)):
+                add(m.group(1), "loaded", node)
             for base in node.bases:
                 b = words(base)
                 if b and imported.get(b[-1], b[-1]) in GENERIC_LOADERS and (b[0] in imported or "datasets" in b):
                     generic[imported.get(b[-1], b[-1])].append((rel, node.lineno))
- 
+
         elif isinstance(node, ast.Call):
             w = words(node.func)
             cls = imported.get(w[0], w[0]) if len(w) == 1 else (w[-1] if w else "")   # IF(...) means ImageFolder(...)
             if w[-1:] == ["load_dataset"] and node.args:       # HuggingFace
                 for name in strings(node.args[0]):
                     add(name, "loaded", node)
+            elif w[-1:] == ["load_data"] and len(w) >= 2 and w[-2] != "datasets" \
+                    and (w[-2] in imported or "datasets" in w[:-2]):    # from keras.datasets import mnist; mnist.load_data()
+                add(imported.get(w[-2], w[-2]), "loaded", node)
             elif w and cls in GENERIC_LOADERS and (w[0] in imported or "datasets" in w):
                 generic[cls].append((rel, node.lineno))        # datasets.ImageFolder(path): which dataset?
                 paths = [s for a in node.args[:1] for s in strings(a)] + \
@@ -241,8 +260,22 @@ def scan_python(path, rel, found, generic, variants):
                 for name in (m.group(1) for a in node.args for s in strings(a) for m in VARIANT_NAMES.finditer(s)):
                     found[normalize(name)]["path"].append((rel, node.lineno))
                     found[normalize(name)]["spelling"].append((name, "path"))
- 
- 
+
+
+def read_source(path):
+    """Python source of a .py file, or of the code cells of a notebook (magics like %matplotlib and !wget removed)."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    if path.suffix != ".ipynb":
+        return text
+    try:
+        cells = json.loads(text).get("cells", [])
+    except ValueError:
+        return ""
+    code = ("".join(c["source"]) if isinstance(c.get("source"), list) else str(c.get("source", ""))
+            for c in cells if c.get("cell_type") == "code")
+    return "\n".join("pass" if line.lstrip().startswith(("%", "!")) else line for cell in code for line in cell.splitlines())
+
+
 def scan_repo(root):
     """Returns (dataset evidence found in code, generic loaders, dataset variants picked by other flags,
     files scanned)."""
@@ -252,26 +285,32 @@ def scan_repo(root):
     count = 0
     for folder, subfolders, files in os.walk(root):   # os.walk never follows symlinked folders
         subfolders[:] = sorted(d for d in subfolders if d not in SKIP_DIRS and not d.startswith("."))
+        base = Path(folder).name                      # a folder named for a dataset that holds data files: nips2017/Adult/
+        if folder != str(root) and (base.lower() in TABULAR_FOLDERS or exact_names(base)) \
+                and any(p.suffix in DATA_EXT for p in itertools.islice(Path(folder).rglob("*"), 2000)):
+            found[normalize(base)]["datafolder"].append((Path(folder).relative_to(root).as_posix() + "/", 0))
+            found[normalize(base)]["spelling"].append((base, "datafolder"))
         for name in sorted(files):
             path = Path(folder) / name
-            if path.is_symlink() or path.stat().st_size > 1_000_000:
+            if path.is_symlink() or path.stat().st_size > (5_000_000 if name.endswith(".ipynb") else 1_000_000):
                 continue
-            if not name.endswith(".py"):
+            if not name.endswith((".py", ".ipynb")):
                 continue
-            scan_python(path, path.relative_to(root).as_posix(), found, generic, variants)
+            scan_python(read_source(path), path.relative_to(root).as_posix(), found, generic, variants)
             count += 1
             if count >= 3000:                         # safety limit for huge repos
                 break
     return found, generic, variants, count
- 
- 
+
+
 # ---------- report ----------
- 
+
 def where(evidence):
     """One example location per kind of evidence, strongest first (at most three)."""
-    return ", ".join([f"{evidence[k][0][0]}:{evidence[k][0][1]} ({KINDS[k]})" for k in KINDS if k in evidence][:3])
- 
- 
+    spot = lambda k: evidence[k][0][0] + (f":{evidence[k][0][1]}" if evidence[k][0][1] else "")   # line 0 = a folder
+    return ", ".join([f"{spot(k)} ({KINDS[k]})" for k in KINDS if k in evidence][:3])
+
+
 def label(key, evidence):
     """The name as the repo spells it (bank_marketing, not bankmarketing), plus any other spellings of it."""
     spelled = evidence.get("spelling", [])
@@ -282,8 +321,8 @@ def label(key, evidence):
     shown = Counter(pool).most_common(1)[0][0]
     others = sorted(set(flag) - {shown})
     return shown + (f" (also written: {', '.join(others)})" if others else "")
- 
- 
+
+
 def variant_lines(variants, found):
     """One line per (flag, function, values): which flag picks the variant and where (files with the same values merge)."""
     groups = {}                                       # (flag, function, values) -> [(file, line)]
@@ -300,13 +339,13 @@ def variant_lines(variants, found):
         context = f", in {func}" + (f", for {label(parent, found[parent])}" if parent else "") if func else ""
         lines.append(f"  - {flag}: {shown} ({where_}{context})")
     return lines
- 
- 
+
+
 def make_report(repo, found, generic, variants, count):
     # only datasets the code declares or loads; a name that only appears in an if-check, a default or a README is left out
     supported = {d: {k: v for k, v in e.items() if k != "path"}   # a path name adds nothing to real support
                  for d, e in found.items() if any(k in e for k in STRONG)}
- 
+
     lines = [f"Repo '{repo}' ({count} files scanned)", "", "SUPPORTED (declared or loaded in code):"]
     lines += [f"  - {label(d, e)}: {where(e)}" for d, e in sorted(supported.items())] or ["  (none found)"]
     if variants:
@@ -319,14 +358,14 @@ def make_report(repo, found, generic, variants, count):
         lines += ["", "Note: no dataset code was recognised. The repo may load data with custom "
                       "code, so read its data files directly."]
     return "\n".join(lines)
- 
- 
+
+
 # ---------- the tool ----------
- 
+
 @tool
 def list_datasets(repo_name: str) -> str:
     """Lists the datasets a cloned repository supports.
- 
+
     Input: repo_name, the name of a folder inside the local 'repos' folder.
     Returns: only the datasets the repo's code declares or loads (a name that appears only in a
     README, a default or a check with no loading code is left out), plus generic folder loaders
@@ -340,7 +379,7 @@ def list_datasets(repo_name: str) -> str:
     name = repo_name.strip().rstrip("/")
     
     print(f"[DEBUG][list_datasets] list_datasets started: {name}", flush=True)
- 
+
     if not name or Path(name).name != name or name in (".", "..") or len(name) > 255:   # a folder name, not a path
         return "Error: repo_name must be a folder name inside 'repos', not a path."
     root = REPOS_DIR / name
@@ -352,19 +391,19 @@ def list_datasets(repo_name: str) -> str:
     
     try:
         found, generic, variants, count = scan_repo(root)
- 
+
         print(
             f"[DEBUG][list_datasets] Scan completed: {count} files, ",
             flush=True,
         )
- 
+
         report = make_report(name, found, generic, variants, count)
         if len(report) > 6000:                            # cut on a whole line and say so
             report = report[:5920].rsplit("\n", 1)[0] + "\n... (output cut at 6000 characters)"
- 
+
         print("[DEBUG][list_datasets] list_datasets finished.", flush=True)
         return report
- 
+
     except Exception as e:
         print(
             f"[ERROR][list_datasets] list_datasets failed: "
@@ -372,10 +411,9 @@ def list_datasets(repo_name: str) -> str:
             flush=True,
         )
         raise
- 
- 
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: python list_datasets.py <repo_name>")
     print(list_datasets.invoke({"repo_name": sys.argv[1]}))
- 
