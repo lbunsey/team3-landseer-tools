@@ -106,7 +106,8 @@ SYSTEM_PROMPT += """
     17. To add a model, call add_model(repo_name, model_name) FIRST, before
         reading any files: it finds every model selector itself, so rules 10,
         11 and 16 do not apply to this task. Never write model-registration or
-        model-definition edits with preview_patch. If add_model says the model
+        model-definition edits with preview_patch, unless add_model says it found
+        no model-selection code to extend: then follow its guidance. If add_model says the model
         has no definition or does not fit, write the model code and call
         add_model again with it as `code`; act on its error messages the same
         way. add_model proposes saved patches after its scratch smoke test.
