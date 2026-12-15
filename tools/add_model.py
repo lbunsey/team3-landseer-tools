@@ -18,7 +18,7 @@ from pathlib import Path
 from langchain_core.tools import tool
 
 from . import patch_preview, patch_store, patch_utils
-from .model_templates import find_template, template_names
+from .model_templates import find_template, template_names, template_title
 
 REPOS_DIR = Path(__file__).resolve().parent.parent / "repos"
 SKIP_DIRS = {"venv", "env", "node_modules", "__pycache__", "site-packages", "build", "dist"}
@@ -471,7 +471,7 @@ def flat(sh):
 
 net, how, out = run(cfg["module"], cfg["factory"], cfg["call"])
 got = shape(out)
-detail = f"built {how}; forward pass on 2x3x{s}x{s} gave {got}"
+detail = f"built {how} ({sum(p.numel() for p in net.parameters()):,} parameters); forward pass on 2x3x{s}x{s} gave {got}"
 ref = None
 if cfg.get("ref"):
     try:
@@ -491,8 +491,11 @@ if ref is not None:
         print(json.dumps({"status": "failed", "detail": detail + f", but the repo's existing model {ref_how} gives "
               f"{ref}. The new model must return outputs of the same form."})); sys.exit()
     detail += f", same form as the existing {ref_how}"
-elif shape(out) != (2, 10):
-    print(json.dumps({"status": "failed", "detail": detail + ", expected (2, 10)"})); sys.exit()
+else:                                         # no existing model to compare with: expect the class count asked for
+    n = re.search(r"\bnum_classes\s*=\s*(\d+)", how)
+    want_shape = (2, int(n.group(1)) if n else 10)
+    if shape(out) != want_shape:
+        print(json.dumps({"status": "failed", "detail": detail + f", expected {want_shape}"})); sys.exit()
 bns = [(n, m) for n, m in net.named_modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
 if "norm_layer" in how:
     bad = [n for n, m in bns if not isinstance(m, ProbeBN)]
@@ -509,11 +512,23 @@ for where, other in cfg.get("others", []):
               f"fails: {type(e).__name__}: {e}"})); sys.exit()
 if cfg.get("others"):
     detail += f"; the calls added at {len(cfg['others'])} other place(s) also build"
+if cfg.get("spec"):                           # is it really the requested architecture?
+    sp, sns = cfg["spec"], {}
+    exec(sp["source"], sns)
+    def arch(m):
+        cs = [x for x in m.modules() if isinstance(x, nn.Conv2d)]
+        return len(cs), sorted({x.out_channels for x in cs}), sum(x.weight.numel() for x in cs)
+    got_a, want = arch(net), arch(sns[sp["factory"]](num_classes=10))
+    if got_a[0] != want[0] or got_a[1] != want[1] or abs(got_a[2] - want[2]) > 0.05 * want[2]:
+        print(json.dumps({"status": "failed", "kind": "architecture", "detail": detail + f"; but it is not a standard "
+              f"{sp['title']}: it has {got_a[0]} conv layers with widths {got_a[1]} and {got_a[2]:,} conv weights, "
+              f"the standard one has {want[0]} conv layers with widths {want[1]} and {want[2]:,}"})); sys.exit()
+    detail += f"; matches the standard {sp['title']} ({want[0]} conv layers, widths {want[1]})"
 print(json.dumps({"status": "passed", "detail": detail}))
 """
 
 
-def smoke_test(root, changes, def_rel, factory, call, size, ref=None, others=()):
+def smoke_test(root, changes, def_rel, factory, call, size, ref=None, others=(), spec=None):
     """Build the model from a scratch copy of the repo's Python files with the changes applied.
     The real repo is not touched. Returns (status, detail)."""
     with tempfile.TemporaryDirectory(prefix="add_model_") as tmp:
@@ -527,7 +542,8 @@ def smoke_test(root, changes, def_rel, factory, call, size, ref=None, others=())
         for rel, text in changes.items():
             (copy / rel).write_text(text, encoding="utf-8")
         cfg = {"module": ".".join(Path(def_rel).with_suffix("").parts), "factory": factory,
-               "call": call or f"{factory}(num_classes=10)", "size": size, "ref": ref, "others": list(others)}
+               "call": call or f"{factory}(num_classes=10)", "size": size, "ref": ref, "others": list(others),
+               "spec": spec}
         try:
             result = subprocess.run([sys.executable, "-c", SMOKE_SCRIPT, str(copy), json.dumps(cfg)],
                                     capture_output=True, text=True, timeout=SMOKE_TIMEOUT, cwd=copy,
@@ -559,10 +575,6 @@ def propose(name, root, model_name, code, input_size, session_id):
     target = normalize(model_name)
     if not target:
         return "Error: model_name must contain letters or digits."
-    for record in patch_store.list_pending_patches():
-        if record.repo_name == name:
-            return (f"Error: repo '{name}' already has changes waiting for review ({record.file_path}, ...). "
-                    "Ask the user to approve or reject them first, then call add_model again.")
 
     sources, defs = load_sources(root)
     sites = [s for src in sources.values() for s in find_sites(src)]
@@ -590,35 +602,69 @@ def propose(name, root, model_name, code, input_size, session_id):
             picked, _, _ = template_branch(s)
             if picked:
                 known_calls.append((s, picked[3]))
-    callees = [words(c.func)[-1] for _, c in known_calls]
+    # every model the selectors build that is defined in the repo itself (not torchvision etc.)
+    branch_calls = [(s, c) for s in dispatch for b in s.get("branches", [])
+                    for c in [next((c for c in map(constructor, b.body) if c is not None), None)] if c is not None]
+    local_calls = [(s, c) for s, c in branch_calls          # bare names only: models.resnet18 is torchvision's
+                   if isinstance(c.func, ast.Name) and defs.get(c.func.id)]
+    callees = [words(c.func)[-1] for _, c in local_calls]
     callees += [words(v)[-1] for s in dispatch if s["kind"] == "registry" for v in s["node"].values if words(v)]
     callee_defs = [defs[c][0] for c in callees if defs.get(c)]
     packages = [package_dir(s["src"], s["module"], root) for s in dispatch if s["kind"] == "getattr"]
-    if callee_defs:
-        models_dir = str(Path(callee_defs[0][0]).parent)
+    if callee_defs:                                                   # the folder most of them live in
+        folders = [str(Path(rel).parent) for rel, _ in callee_defs]
+        models_dir = max(dict.fromkeys(folders), key=folders.count)
     elif any(packages):
         models_dir = next(p for p in packages if p).relative_to(root).as_posix()
     else:
         models_dir = str(Path(dispatch[0]["src"].rel).parent)
 
+    shown, styles = set(), []                                         # how the repo calls its models
+    for s, c in local_calls or known_calls:
+        if s["src"].seg(c) not in shown:                              # each distinct way of calling once
+            shown.add(s["src"].seg(c))
+            styles.append(f"{s['src'].seg(c)} ({s['src'].rel}:{c.lineno})")
+
+    def interface_lines(example):
+        """What code passed as `code` must match: the repo's interface, never its architecture."""
+        out = []
+        if styles:
+            out.append("  - be callable the same way the repo calls its models: " + styles[0])
+            if len(styles) > 1:
+                out.append("    other models are called like: " + "; ".join(styles[1:4]) +
+                           " (a selector whose calls your model does not accept is left alone)")
+            if any("norm_layer" in st for st in styles):
+                out.append("  - build EVERY BatchNorm layer as norm_layer(num_features): the repo swaps in its own "
+                           "BatchNorm subclass through this argument")
+        if example:
+            out.append(f"  - copy the INTERFACE of {example[0]}:{example[1].lineno} ({signature(example[1])}): its "
+                       "arguments, how it builds BatchNorm and what it returns. Do NOT copy its architecture "
+                       f"(channel widths, depth, blocks): use the standard architecture of '{model_name}'")
+        return out
+
     # names the model may have: as given, or with the repo's usual ending (resnet18 -> resnet18_encoder)
     targets = {target} | {target + suffix for suffix in name_suffixes(dispatch)}
 
     # 1) the model's code: user-supplied, already in the repo, or a built-in template
-    new_files, notes, origin = {}, [], ""
+    new_files, notes, origin, spec, standard = {}, [], "", None, None
     if code.strip():
         try:
             tree = ast.parse(code)
         except SyntaxError as e:
             return f"Error: the supplied code does not parse: line {e.lineno}: {e.msg}"
+        # several candidates (e.g. a _ResNet20 backbone and a resnet20_encoder wrapper): prefer the one
+        # the repo's selectors can call, then a factory function
         found = sorted((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
-                        and normalize(n.name) in targets), key=lambda n: not isinstance(n, ast.FunctionDef))
+                        and normalize(n.name) in targets),
+                       key=lambda n: (not any(accepts(n, c) for _, c in known_calls), not isinstance(n, ast.FunctionDef)))
         if not found:
             return f"Error: the supplied code must define a top-level function or class named like '{model_name}'."
         factory, fn = found[0].name, found[0]
         def_rel = (Path(models_dir) / f"{factory.lower()}.py").as_posix()
         new_files[def_rel] = code if code.endswith("\n") else code + "\n"
         origin = f"new file {def_rel} (code supplied by the agent)"
+        if (std := find_template(model_name)) is not None:            # check it really is that architecture
+            spec = {"source": std[2], "factory": std[0], "title": template_title(model_name)}
     elif (hit := find_definition(targets, defs, models_dir)) is not None:
         def_rel, node = hit
         factory, fn = node.name, node
@@ -631,6 +677,7 @@ def propose(name, root, model_name, code, input_size, session_id):
             def_rel = (Path(models_dir) / f"landseer_{stem}.py").as_posix()
         new_files[def_rel] = body
         origin = f"new file {def_rel} (built-in template)"
+        standard = (template_title(model_name), body)
         notes += [note] if note else []
     else:
         example = callee_defs[0] if callee_defs else None
@@ -639,15 +686,7 @@ def propose(name, root, model_name, code, input_size, session_id):
                  "Write the model yourself and call add_model again with the full module source as `code`. It must:",
                  f"  - define a top-level function or class named like '{model_name}'",
                  "  - import everything it uses (e.g. torch, torch.nn as nn)"]
-        if known_calls:
-            s, c = known_calls[0]
-            lines.append(f"  - be callable the same way the repo calls its models: {s['src'].seg(c)} "
-                         f"({s['src'].rel}:{c.lineno})")
-            if any(k.arg == "norm_layer" for k in c.keywords) or "norm_layer" in s["src"].seg(c):
-                lines.append("  - build EVERY BatchNorm layer as norm_layer(num_features): the repo swaps in its own "
-                             "BatchNorm subclass through this argument")
-        if example:
-            lines.append(f"  - follow the existing definition {example[0]}:{example[1].lineno}: {signature(example[1])}")
+        lines += interface_lines(example)
         lines.append(f"It will be saved in {models_dir or '.'}/ and registered automatically.")
         return "\n".join(lines)
 
@@ -688,6 +727,17 @@ def propose(name, root, model_name, code, input_size, session_id):
             else:
                 notes.append(f"{src.rel}:{s['node'].lineno}: getattr on '{s['module']}' but it is not a local "
                              "package, so it was left alone.")
+    def adapt_standard(reason):
+        title, body = standard
+        return "\n".join([f"Error: add_model has the standard definition of '{model_name}' ({title}), but it cannot "
+                          f"be used as-is in this repo: {reason}",
+                          "Write a version that keeps EXACTLY this architecture but matches how the repo builds its "
+                          "models (e.g. wrap it), and call add_model again with the full module as `code`. It must:",
+                          *interface_lines(callee_defs[0] if callee_defs else None),
+                          "The standard definition:", body])
+
+    if not registered and standard:
+        return adapt_standard("; ".join(n for n in notes if "left alone" in n) or "no model selector accepts it")
     if not registered:
         return ("Error: found model-selection code but could not extend it automatically.\n" + "\n".join(notes) +
                 "\nTo support it anyway, write a version of the model that accepts the arguments shown above and "
@@ -701,6 +751,11 @@ def propose(name, root, model_name, code, input_size, session_id):
     for src in sources.values():
         if src.edits:
             changes[src.rel] = src.updated()
+    clash = [r.file_path for r in patch_store.list_pending_patches()      # only pending edits of the same files
+             if r.repo_name == name and r.file_path in changes]
+    if clash:
+        return (f"Error: {', '.join(sorted(set(clash)))} in '{name}' already has changes waiting for review. "
+                "Ask the user to approve or reject them first, then call add_model again.")
     for rel, text in changes.items():
         try:
             ast.parse(text)
@@ -715,7 +770,13 @@ def propose(name, root, model_name, code, input_size, session_id):
             seen.add(call)
             others.append((where, call))
     status, detail = smoke_test(root, changes, def_rel, factory, calls[0][1] if calls else None, input_size,
-                                ref, others)
+                                ref, others, spec)
+    if status == "failed" and standard:
+        return adapt_standard(f"its smoke test failed: {detail}")
+    if status == "failed" and spec and "is not a standard" in detail:
+        return (f"Error: the model was not proposed because it is not the requested architecture: {detail}\n"
+                "Keep the repo's interface but fix the architecture, and call add_model again with it as `code`. "
+                "The standard definition to base it on:\n" + spec["source"])
     if status == "failed":
         return (f"Error: the model was not proposed because the smoke test failed: {detail}\n"
                 "Fix the model code (pass it as `code`) and call add_model again.")
